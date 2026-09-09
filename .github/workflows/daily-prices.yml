@@ -29,7 +29,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install deps
-        run: pip install finance-datareader supabase
+        # 버전을 고정한다. 핀이 없으면 매 실행마다 최신 버전을 새로 받는 구조라
+        # 업스트림 breaking change가 우리 코드는 그대로인데 조용히 깨뜨릴 수 있다
+        # (news.yml에서 이미 같은 이유로 claude-code 버전을 고정해 뒀다).
+        # 올릴 때는 이 숫자를 의도적으로 바꾸고 workflow_dispatch로 한 번 확인한 뒤 커밋할 것.
+        run: pip install finance-datareader==0.9.202 supabase==2.31.0
 
       - name: Update prices
         env:

@@ -19,6 +19,9 @@ KRX 전 종목 스냅샷(fdr.StockListing('KRX') — 1회 호출에 전 종목�
      → 그 종목만 FDR 수정주가로 RESYNC_YEARS년 전체 이력을 다시 받는다.
      (거래정지 후 재개 종목도 걸릴 수 있지만 재적재는 멱등이라 무해)
 
+스냅샷이 막히면(상류 장애) ①②를 건너뛰고 폴백으로 간다 — 종목별 시계열을 동시에
+받아 빠진 거래일만 채운다. 자세한 배경은 FALLBACK_WORKERS 주석 참고.
+
 - 대상을 DB에서 읽으므로 새 종목을 온보딩하면 자동으로 포함된다.
 - 웹은 ISR이라 DB 갱신이면 자동 반영.
 
@@ -28,6 +31,7 @@ KRX 전 종목 스냅샷(fdr.StockListing('KRX') — 1회 호출에 전 종목�
 import datetime as dt
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import FinanceDataReader as fdr
 from supabase import create_client
@@ -39,6 +43,16 @@ RESYNC_YEARS = 15      # 재적재 시 다시 받을 이력 (루트 config.PRICE
 SHARES_DRIFT = 0.005   # 상장주식수가 이 비율 넘게 달라지면 companies.shares 갱신
 MAX_BACKFILL = 300     # 한 실행에서 결손 치유할 최대 종목 수 (타임아웃 방지, 나머지는 다음 실행)
 REF_CODE = "005930"    # 거래일 달력 기준 종목 (삼성전자 — 거래정지 가능성 사실상 없음)
+
+# ── 스냅샷 폴백 ─────────────────────────────────────────────
+# fdr.StockListing('KRX')는 KRX를 직접 읽지 않는다. KRX에 최신 영업일을 물어본 뒤
+# 제3자 저장소(FinanceData/fdr_krx_data_cache)의 data/listing/krx/<날짜>.csv를 받아온다.
+# KRX가 오픈데이터를 로그인 뒤로 옮기면서 생긴 우회로인데, 그 저장소가 파일 발행을
+# 멈추면(2026-09-08 발생) 404가 나고 이 스크립트가 통째로 죽는다.
+# 종목별 시계열(fdr.DataReader — 네이버 경유)은 그때도 멀쩡했으므로, 스냅샷이 막히면
+# 종목별 조회로 떨어진다. 느리지만 동시 조회로 1,600여 종목이 ~15분 (Actions 25분 제한 내).
+FALLBACK_WORKERS = 12  # 폴백 시 동시 조회 수 (실측: 12스레드로 24종목 12초)
+MAX_FALLBACK = 2500    # 폴백 한 실행의 상한 (나머지는 다음 실행에서 이어 채움)
 
 
 def get_client():
@@ -71,8 +85,15 @@ def upsert_prices(client, records):
 
 
 def market_snapshot():
-    """오늘 KRX 전 종목 {코드: (종가, 시가총액, 상장주식수, 거래량)}."""
-    df = fdr.StockListing("KRX")
+    """오늘 KRX 전 종목 {코드: (종가, 시가총액, 상장주식수, 거래량)}.
+
+    상류(KRX→GitHub 캐시)가 막히면 None을 돌려준다 — 호출부가 종목별 폴백으로 넘어간다.
+    여기서 예외를 그대로 올리면 스크립트 전체가 죽어 그날 주가가 통째로 비어버린다."""
+    try:
+        df = fdr.StockListing("KRX")
+    except Exception as e:  # noqa: BLE001 — 상류 장애 종류를 가리지 않고 폴백
+        print(f"[경고] KRX 전 종목 스냅샷 실패 → 종목별 조회로 폴백합니다: {e}")
+        return None
     out = {}
     for _, r in df.iterrows():
         try:
@@ -105,6 +126,43 @@ def fetch_closes_fdr(code, start):
     return out
 
 
+def backfill_by_ticker(client, targets, need, shares_db, names, start):
+    """전 종목 스냅샷이 막혔을 때: 종목별 시계열을 동시에 받아 빠진 거래일만 채운다.
+
+    조회는 스레드로 병렬화하되 upsert는 메인 스레드에서만 한다(supabase 클라이언트 공유 회피).
+    시가총액은 KRX Marcap을 못 받으므로 종가 × companies.shares로 환산한다.
+    반환: (적재 행수, 성공 종목 수, 실패 종목 수)"""
+    total = healed = failed = 0
+    records = []
+    with ThreadPoolExecutor(FALLBACK_WORKERS) as ex:
+        futures = {ex.submit(fetch_closes_fdr, c, start): c for c in targets}
+        for i, fut in enumerate(as_completed(futures), 1):
+            code = futures[fut]
+            try:
+                series = fut.result()
+            except Exception as e:  # noqa: BLE001 — 한 종목 실패가 전체를 막지 않게
+                failed += 1
+                if failed <= 10:   # 로그 폭주 방지 — 앞 10건만 상세히
+                    print(f"  ✗ {names.get(code, code)}({code}): {e}")
+                continue
+            rows = [{"stock_code": code, "date": d, "close": c,
+                     "market_cap": c * shares_db.get(code) if shares_db.get(code) else None}
+                    for d, c in series if d in need[code]]
+            if rows:
+                records.extend(rows)
+                healed += 1
+            if len(records) >= 1000:            # 모으는 대로 흘려보내 메모리 억제
+                upsert_prices(client, records)
+                total += len(records)
+                records = []
+            if i % 200 == 0:
+                print(f"  … {i}/{len(targets)}종목 조회 완료")
+    if records:
+        upsert_prices(client, records)
+        total += len(records)
+    return total, healed, failed
+
+
 def main():
     client = get_client()
     companies = fetch_all(lambda a, b: client.table("companies")
@@ -135,6 +193,26 @@ def main():
         stored_dates.setdefault(r["stock_code"], set()).add(r["date"])
 
     snap = market_snapshot()
+    if snap is None:
+        # ── 폴백: 스냅샷 없이 종목별로 빠진 거래일을 채운다 ──
+        # 오늘치와 밀린 결손을 한 경로에서 같이 메우므로 ①②를 대신한다.
+        # 스냅샷에만 있는 정보(상장주식수·거래정지 여부·상장폐지 후보)는 이번 회차엔 건너뛴다.
+        expected_all = {d for d in trading_days if d >= cutoff}
+        need = {c: expected_all - stored_dates.get(c, set()) for c in codes}
+        targets = sorted(c for c in codes if need[c])
+        print(f"오늘({today_iso}) 거래일: {is_trading_today} · "
+              f"폴백 대상 {len(targets)}종목 (동시 {FALLBACK_WORKERS})")
+        if len(targets) > MAX_FALLBACK:
+            print(f"  상한 초과 — {MAX_FALLBACK}종목만 이번에 처리 (나머지는 다음 실행)")
+            targets = targets[:MAX_FALLBACK]
+        start = today - dt.timedelta(days=WINDOW_DAYS + 7)
+        total, healed, failed = backfill_by_ticker(
+            client, targets, need, shares_db, names, start)
+        print(f"\n완료(폴백): {total}행 upsert, {healed}종목 갱신, {failed}종목 실패")
+        if failed and healed == 0:
+            sys.exit("폴백도 전량 실패 — 상류 데이터 소스를 확인하세요.")
+        return
+
     print(f"KRX 스냅샷 {len(snap)}종목, 오늘({today_iso}) 거래일: {is_trading_today}")
 
     total, jump_codes = 0, set()
