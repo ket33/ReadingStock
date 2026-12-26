@@ -64,7 +64,7 @@ export async function getStatementsData(stockCode: string): Promise<StatementsDa
         .range(1000, 1999),
       // BS 분기말 잔액 (시점 잔액 — 1Q/2Q_cum/3Q_cum/FY)
       supabase.from("financials")
-        .select("fiscal_year,period,statement,account_raw,account_std,value")
+        .select("fiscal_year,period,statement,account_raw,account_std,value,fs_div")
         .eq("stock_code", stockCode)
         .eq("statement", "BS")
         .in("period", ["1Q", "2Q_cum", "3Q_cum", "FY"])
@@ -91,10 +91,20 @@ export async function getStatementsData(stockCode: string): Promise<StatementsDa
   const bsQuarter = (bsQuarterQ.data ?? []) as FinancialRow[];
   const rndRows = (rndQ.data ?? []) as FinancialRow[];
 
-  return buildStatements(
+  const data = buildStatements(
     [...fin, ...finDetail],
     [...finQuarter, ...finQuarterDetail, ...bsQuarter],
     rndRows,
     (companyQ.data as { sector: string | null }).sector,
   );
+  const periods = ["1Q", "2Q_cum", "3Q_cum", "FY"];
+  const rank = (r: FinancialRow) => r.fiscal_year * 4 + periods.indexOf(r.period);
+  const latest = Math.max(...bsQuarter.map(rank));
+  const basis = new Set((bsQuarter as (FinancialRow & { fs_div?: string })[])
+    .filter(row => rank(row) === latest).map(row => row.fs_div));
+  if (basis.size === 1) {
+    if (basis.has("CFS")) data.latestBasis = "CFS";
+    if (basis.has("OFS")) data.latestBasis = "OFS";
+  }
+  return data;
 }

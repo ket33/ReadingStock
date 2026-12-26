@@ -320,7 +320,7 @@ export default function FundamentalsTab({ stockCode, companyName }: {
   // 피어 규모에 맞춰 매출 축 단위를 조/억 중에 고른다(소형주 그룹이 0.0조로 뭉개지지 않게)
   const revUnit = pickFyAmountUnit(peers, fy, "revenue");
   const writtenAt = d.createdAt
-    ? new Date(d.createdAt).toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" })
+    ? new Date(d.createdAt).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul", year: "numeric", month: "long", day: "numeric" })
     : null;
 
   return (

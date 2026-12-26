@@ -157,7 +157,7 @@ export default function ArticleTab({ article, charts, sector, industryGroup, sto
   const parts = splitBody(mainBody);
   const summaryLines = parseSummary(article.summary); // 없으면 박스 자체를 렌더하지 않는다
   const created = new Date(article.created_at).toLocaleDateString("ko-KR", {
-    year: "numeric", month: "long", day: "numeric",
+    timeZone: "Asia/Seoul", year: "numeric", month: "long", day: "numeric",
   });
   const core = basedOnCore(article.based_on);
   const coreLabel = basedOnLabel(core);

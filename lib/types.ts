@@ -200,6 +200,7 @@ export interface StmtView {
 }
 
 export interface StatementsData {
+  latestBasis?: "CFS" | "OFS";
   annual: StmtView;
   quarterly: StmtView;
 }

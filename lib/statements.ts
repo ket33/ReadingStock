@@ -391,7 +391,7 @@ const CF_MAIN: ItemDef[] = [
       { name: "단기차입금 등 순증감", match: n => n.includes("순증"), statements: ["CF"] },
       {
         name: "배당금의 지급", sign: "outflow",
-        match: n => n.includes("배당금") && n.includes("지급"), statements: ["CF"],
+        match: n => n.includes("배당") && n.includes("지급") && !/수취|미지급/.test(n), statements: ["CF"],
       },
       {
         name: "자기주식의 취득", sign: "outflow",

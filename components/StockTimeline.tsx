@@ -5,6 +5,7 @@
 // 항목: [날짜 · 유형](작게) 윗줄 + 제목 아랫줄(최대 2줄) — 전체 3줄 이내.
 // 한 번에 8개씩 보여주고, 그 이상은 '더보기'로 펼친다.
 import { useState } from "react";
+import { kstDateKey } from "@/lib/news-format";
 import type { CompanyNews, ReportEvent } from "@/lib/types";
 
 const PAGE = 8;
@@ -17,8 +18,7 @@ interface TimelineEntry {
 }
 
 function fmtDate(iso: string): string {
-  const d = new Date(iso);
-  return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
+  return kstDateKey(iso).replaceAll("-", ".");
 }
 
 export default function StockTimeline({ news, reports, onOpenNews, onOpenReport }: {

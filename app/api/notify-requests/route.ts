@@ -65,11 +65,25 @@ async function run(request: Request) {
       // 분석글이 완성됐는지 확인
       const { data: articles } = await admin
         .from("articles")
-        .select("body")
+        .select("body,summary")
         .eq("stock_code", stockCode)
         .order("created_at", { ascending: false })
         .limit(1);
       if (!articles?.length) continue; // 아직 글 없음 — 대기 유지
+      // 게시 작업 도중이거나 본문만 적재된 경우 완료 메일을 보내지 않는다.
+      const { body, summary } = articles[0];
+      const headings = Array.from(String(body).matchAll(/^## (\d+)\. /gm), m => m[1]);
+      if (headings.join(",") !== "1,2,3,4,5,6,7" || /후배|자동 작성 초안/.test(body)) continue;
+      let lines: unknown;
+      try { lines = JSON.parse(summary ?? "null"); } catch { continue; }
+      if (!Array.isArray(lines) || lines.length !== 5 ||
+          !lines.every(s => typeof s === "string" && s.trim())) continue;
+      const { data: parts, error: partsError } = await admin
+        .from("fundamentals").select("section,body").eq("stock_code", stockCode);
+      if (partsError) throw partsError;
+      if (!["growth", "profitability", "health", "shareholder"].every(
+        key => parts?.some(p => p.section === key && p.body?.trim())
+      )) continue;
 
       const { data: company } = await admin
         .from("companies")
