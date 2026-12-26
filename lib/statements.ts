@@ -630,9 +630,13 @@ function buildView(
     return rndRows.find(r => r.period === c.q && r.fiscal_year === c.year)?.value ?? null;
   });
   if (rndValues.some(v => v != null)) {
+    // Keep the reporting scope attached to R&D when only specific subsidiaries report it.
+    const scoped = rndRows.find(r => r.account_raw?.endsWith(" 공시분)"));
+    const name = scoped ? scoped.account_raw.replace(/^연구개발비용/, "연구개발비") :
+      rndRows.some(r => r.account_raw === "경상연구개발비(비용 주석)") ? "경상연구개발비" : "연구개발비";
     isItems.push({
       name: "부가항목", values: cols.map(() => null),
-      children: [{ name: "연구개발비", values: rndValues }],
+      children: [{ name, values: rndValues }],
     });
   }
 
