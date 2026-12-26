@@ -1,58 +1,50 @@
-# 매일 저녁 당일 종가 + 스크리너 스냅샷 갱신
-#   1) update_prices_daily.py   — KRX 전 종목 스냅샷 1회 호출로 종가 upsert
-#                                 (2,500종목 대응: 종목별 순차 호출 아님. 결손 치유·분할 재적재 포함)
-#   2) update_screener_daily.py — rpc('refresh_screener') 1회 — 계산은 전부 DB 안에서
-# 크론 시각(UTC)은 '의도'일 뿐 — GitHub Actions 예약은 정시에 1~2시간씩 밀린다(공식 미보장).
-# 그래서 장 마감(15:30) 직후 07:00부터 3회로 촘촘히 걸어, 지연돼도 저녁 전에 반영되게 한다.
-#   UTC 07:00 = KST 16:00 (마감 직후) · 09:00 = KST 18:00 · 11:00 = KST 20:00
-#   전부 upsert·멱등이라 중복 무해. 휴장일은 기준종목 달력으로 자동 감지.
-# ※ metrics(TTM 지표) 자체는 분기 공시가 떠야 바뀜 → 루트 파이프라인(run_all.py) 소관
 name: daily-prices
 
 on:
   schedule:
-    - cron: "0 7 * * 1-5"
-    - cron: "0 9 * * 1-5"
-    - cron: "0 11 * * 1-5"
-  workflow_dispatch: {}   # 수동 실행 버튼 (테스트용)
+    # KST 08:37 Tue-Sat after the US close, 18:17 & 21:37 Mon-Fri after Seoul closes.
+    - cron: "37 23 * * 1-5"
+    - cron: "17 9 * * 1-5"
+    - cron: "37 12 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      audit:
+        description: Recheck recent sessions and fill late prices
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/daily-prices.yml"
+      - "scripts/market_sync.py"
+      - "scripts/test_market_sync.py"
+
+permissions:
+  contents: read
+concurrency:
+  group: readingstock-market
+  cancel-in-progress: false
 
 jobs:
-  update:
+  sync:
     runs-on: ubuntu-latest
-    # 평시엔 2~3분. 대량 결손 치유(Actions 장애 다음 날)나 분할 재적재가 겹치면 길어질 수 있어 여유
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install deps
-        # 버전을 고정한다. 핀이 없으면 매 실행마다 최신 버전을 새로 받는 구조라
-        # 업스트림 breaking change가 우리 코드는 그대로인데 조용히 깨뜨릴 수 있다
-        # (news.yml에서 이미 같은 이유로 claude-code 버전을 고정해 뒀다).
-        # 올릴 때는 이 숫자를 의도적으로 바꾸고 workflow_dispatch로 한 번 확인한 뒤 커밋할 것.
-        run: pip install finance-datareader==0.9.202 supabase==2.31.0
-
-      - name: Update prices
+      - run: pip install finance-datareader==0.9.202
+      - run: python scripts/test_market_sync.py
+      - name: Apply only on schedule or manual dispatch, verify against production
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: python scripts/update_prices_daily.py
-
-      # 주가가 실패해도 스냅샷은 어제 주가 기준으로라도 갱신되도록 always()
-      - name: Update screener snapshot
-        if: always()
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: python scripts/update_screener_daily.py
-
-      # 시장지표(코스피·코스닥·S&P500·나스닥) — 워치리스트 성과 비교선용
-      - name: Update market indices
-        if: always()
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: python scripts/update_indices_daily.py
+          AUDIT_RECENT: ${{ (inputs.audit || github.event.schedule == '37 12 * * 1-5') && '1' || '0' }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            python -u scripts/market_sync.py --apply
+          fi
+          python -u scripts/market_sync.py --check
