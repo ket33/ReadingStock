@@ -21,7 +21,7 @@ export interface TtmPoint {
 export interface Peer { code: string; name: string; isSelf: boolean; }
 export interface ShareholderYear {
   year: number; div: number; buyback: number;   // 억원
-  partial?: boolean;             // 사업보고서 전(반기까지)이면 true — 빗금으로 구분해 그린다
+  partial?: "2Q" | "3Q";
 }
 
 export interface FundamentalsData {
@@ -113,35 +113,40 @@ export async function loadFundamentals(sb: SupabaseClient, code: string): Promis
   for (const s of scr) ttm[s.stock_code] = s;
 
   // 4) 주주환원(본인, CF 실측): 배당금지급 + 자기주식취득, 연도별 억원
-  // FY(연간)와 2Q_cum(반기 누적)을 함께 받는다. 사업보고서가 아직 없는 올해도
-  // 반기까지 집행한 금액이 현금흐름표에 이미 찍혀 있어서, 그 해를 통째로 비우지 않는다.
-  // 연간 막대 옆에 반기 막대를 그냥 세우면 급감한 것처럼 보이므로 partial로 표시해 빗금 처리한다.
-  const { data: cf } = await sb.from("financials")
+  // 동일 연도 누적액을 더하지 않고 연간 → 9개월 → 반기 순으로 선택한다.
+  const { data: cf, error } = await sb.from("financials")
     .select("fiscal_year,period,account_raw,value").eq("stock_code", code)
-    .eq("statement", "CF").in("period", ["FY", "2Q_cum"])
-    .or("account_raw.ilike.%배당금%,account_raw.ilike.%자기주식%");
-  // 기간별로 따로 모은 뒤 합친다 — 같은 해에 FY가 있으면 FY가 이기고, 없을 때만 반기를 쓴다.
-  const acc = { FY: new Map<number, { div: number; buyback: number }>(),
-                H1: new Map<number, { div: number; buyback: number }>() };
+    .eq("statement", "CF").in("period", ["FY", "3Q_cum", "2Q_cum"])
+    .or("account_raw.ilike.%배당%,account_raw.ilike.%자기주식%,account_raw.ilike.%자사주%");
+  if (error) throw error;
+  const periods = ["FY", "3Q_cum", "2Q_cum"] as const;
+  type Period = typeof periods[number];
+  type Cash = { div: number; buyback: number };
+  const acc = new Map<number, Partial<Record<Period, Cash>>>();
   for (const r of cf ?? []) {
-    const nm = ((r.account_raw as string) || "").replace(/\s/g, "");
-    const v = Math.abs((r.value as number) ?? 0);
-    const y = r.fiscal_year as number;
-    const bucket = (r.period as string) === "FY" ? acc.FY : acc.H1;
-    const d = bucket.get(y) ?? { div: 0, buyback: 0 };
-    if (nm.includes("배당금") && nm.includes("지급") && !nm.includes("수취")) d.div += v;
-    else if (nm.includes("자기주식") && nm.includes("취득")) d.buyback += v;
-    bucket.set(y, d);
+    if (r.value == null) continue;
+    const nm = String(r.account_raw ?? "").replace(/\s/g, "");
+    const dividend = nm.includes("배당") && nm.includes("지급") && !/수취|미지급/.test(nm);
+    const buyback = /자기주식|자사주/.test(nm) && nm.includes("취득");
+    if (!dividend && !buyback) continue;
+    const year = r.fiscal_year as number;
+    const period = r.period as Period;
+    const byPeriod = acc.get(year) ?? {};
+    const amounts = byPeriod[period] ?? { div: 0, buyback: 0 };
+    amounts[dividend ? "div" : "buyback"] += Math.abs(Number(r.value));
+    byPeriod[period] = amounts;
+    acc.set(year, byPeriod);
   }
-  const years = [...new Set([...acc.FY.keys(), ...acc.H1.keys()])].sort((a, b) => a - b);
-  const shareholder: ShareholderYear[] = years.slice(-10).map(year => {
-    const full = acc.FY.get(year);
-    const v = full ?? acc.H1.get(year)!;
-    return {
+  const shareholder: ShareholderYear[] = [];
+  for (const year of [...acc.keys()].sort((a, b) => a - b).slice(-10)) {
+    const buckets = acc.get(year)!;
+    const period = periods.find(p => buckets[p])!;
+    const v = buckets[period]!;
+    shareholder.push({
       year, div: v.div / 1e8, buyback: v.buyback / 1e8,
-      ...(full ? {} : { partial: true }),
-    };
-  });
+      partial: period === "FY" ? undefined : period === "3Q_cum" ? "3Q" : "2Q",
+    });
+  }
 
   return { narratives, basedOn, createdAt, peers, fy, ttm, shareholder };
 }

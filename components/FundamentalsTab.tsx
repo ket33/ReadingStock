@@ -178,7 +178,7 @@ function ShareholderBar({ data }: { data: FundamentalsData["shareholder"] }) {
   // 데이터는 억 단위. 축을 '천억'으로 고정하면 환원액이 작은 회사는 전부 0천으로 눌린다.
   // 매출 차트와 같은 기준을 쓰도록 원으로 환산해 단위를 고른 뒤 다시 억으로 되돌린다.
   const u = pickAmountUnit(data.map(d => (d.div + d.buyback) * 1e8));
-  const partialYear = data.find(d => d.partial)?.year;
+  const partials = data.filter(d => d.partial);
   const div = u.scale / 1e8; // 억 → 표시단위 환산 계수 (억이면 1, 조면 10,000)
   const fmt = (v: number) => `${numFmt(v / div, u.dec)}${u.unit}`;
   return (
@@ -187,14 +187,14 @@ function ShareholderBar({ data }: { data: FundamentalsData["shareholder"] }) {
       caption={
         <>
           현금흐름표 실측, 최근 10년, 단위: {u.unit} 원
-          {partialYear != null && <><br />{partialYear}년은 2Q 누적</>}
+          {partials.map(d => <span key={d.year}><br />{d.year}년은 {d.partial} 누적</span>)}
         </>
       }
       tall
     >
       <ResponsiveContainer>
         <BarChart data={data} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
-          {/* 반기까지만 집행된 해를 구분하는 빗금 — 연간 막대와 나란히 두면
+          {/* 분기 누적만 확인된 해를 구분하는 빗금 — 연간 막대와 나란히 두면
               급감한 것처럼 보여서, 아직 한 해가 안 끝났다는 걸 무늬로 알린다 */}
           <defs>
             <pattern id="rs-partial-div" width={6} height={6}
@@ -386,7 +386,11 @@ export default function FundamentalsTab({ stockCode, companyName }: {
           <ChartCard title="FCF 수익률" caption={`${peers[0]?.name ?? ""} 단독, 시총 대비 FCF, 단위: %`}>
             <PeerLine peers={peers.slice(0, 1)} fy={fy} field="fcf_yield" unit="%" dec={1} colors={colors} />
           </ChartCard>
-          <ShareholderBar data={shareholder} />
+          {shareholder.length ? <ShareholderBar data={shareholder} /> : (
+            <div className="p-5 text-sm text-on-surface-variant">
+              현금흐름표에서 배당 지급이나 자사주 매입 금액을 따로 확인할 수 없어요.
+            </div>
+          )}
         </div>
       </Section>
 
