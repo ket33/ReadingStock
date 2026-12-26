@@ -265,6 +265,8 @@ export async function getStockPageData(stockCode: string): Promise<StockPageData
       .in("period", ["1Q", "2Q", "3Q", "4Q"])
       .in("statement", ["IS", "CIS", "CF", "FIN"])   // FIN: 금융업 순영업수익 합성행(분기 차트용)
       .not("account_std", "is", null)
+      .order("fiscal_year", { ascending: false })
+      .order("id")
       .limit(1000),
     supabase.from("metrics").select("*").eq("stock_code", stockCode),
     supabase.from("prices").select("date,close,market_cap")

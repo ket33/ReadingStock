@@ -84,11 +84,15 @@ export async function getIndustryGrowth(): Promise<GrowthData> {
       .select("group_id,quarter,revenue_growth_ltm,member_count,growers_count,median_growth,revenue_cagr_3y,opm_change_pp,revenue_ltm,members,industry_groups(name)")
       .order("quarter_end").order("group_id")
       .range(from, to));
-  if (flat.length > 0) {
+  const fb = fallback as { quarters: string[]; rows: FlatRow[] };
+  // 마지막 페이지 조회 실패로 최신 분기가 사라지거나 일부 산업만 남으면 스냅샷 사용
+  const last = fb.quarters[fb.quarters.length - 1];
+  const latest = flat.at(-1)?.quarter;
+  if (latest && latest >= last &&
+      flat.filter(r => r.quarter === latest).length >= fb.rows.filter(r => r.quarter === last).length) {
     const quarters = [...new Set(flat.map(r => r.quarter))].sort();
     return assemble(flat, quarters.slice(-11));
   }
   // 폴백: 배치 JSON 스냅샷 (테이블이 아직 없거나 비어 있을 때)
-  const fb = fallback as { quarters: string[]; rows: FlatRow[] };
   return assemble(fb.rows, fb.quarters);
 }

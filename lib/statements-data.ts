@@ -35,6 +35,9 @@ export async function getStatementsData(stockCode: string): Promise<StatementsDa
         .in("period", ["1Q", "2Q", "3Q", "4Q"])
         .in("statement", ["IS", "CIS", "CF", "FIN"])
         .not("account_std", "is", null)
+        .gte("fiscal_year", thisYear - 6)
+        .order("fiscal_year", { ascending: false })
+        .order("id")
         .limit(1000),
       // 분기 미매핑 세부 — 요청당 1,000행 하드캡이라 정렬 고정 후 2페이지로 나눠 받는다
       supabase.from("financials")
@@ -46,6 +49,7 @@ export async function getStatementsData(stockCode: string): Promise<StatementsDa
         .gte("fiscal_year", thisYear - 6)
         .order("fiscal_year", { ascending: false })
         .order("account_raw")
+        .order("id")
         .range(0, 999),
       supabase.from("financials")
         .select("fiscal_year,period,statement,account_raw,account_std,value")
@@ -56,6 +60,7 @@ export async function getStatementsData(stockCode: string): Promise<StatementsDa
         .gte("fiscal_year", thisYear - 6)
         .order("fiscal_year", { ascending: false })
         .order("account_raw")
+        .order("id")
         .range(1000, 1999),
       // BS 분기말 잔액 (시점 잔액 — 1Q/2Q_cum/3Q_cum/FY)
       supabase.from("financials")

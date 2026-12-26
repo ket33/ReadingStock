@@ -617,8 +617,14 @@ function buildView(
 
   // 부가항목: 연구개발비 (보고서 파싱분 — 최근 데이터만 존재)
   const rndValues = cols.map(c => {
-    if (c.kind === "TTM")
-      return rndRows.find(r => r.period === "TTM")?.value ?? null;
+    if (c.kind === "TTM") {
+      const latest = idx.ttmQuarters.at(-1);
+      if (!latest) return null;
+      // 이전 적재분의 TTM은 2026년 상반기까지다. 새 분기에는 해당 분기 값만 쓴다.
+      const legacy = latest.year < 2026 || (latest.year === 2026 && ["1Q", "2Q"].includes(latest.q));
+      const period = legacy ? "TTM" : "TTM_" + latest.q;
+      return rndRows.find(r => r.fiscal_year === latest.year && r.period === period)?.value ?? null;
+    }
     if (c.kind === "FY")
       return rndRows.find(r => r.period === "FY" && r.fiscal_year === c.year)?.value ?? null;
     return rndRows.find(r => r.period === c.q && r.fiscal_year === c.year)?.value ?? null;

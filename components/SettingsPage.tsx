@@ -16,6 +16,24 @@ export default function SettingsPage() {
   const [confirmDel, setConfirmDel] = useState(false);
   const [delBusy, setDelBusy] = useState(false);
   const [delErr, setDelErr] = useState<string | null>(null);
+  const [savingMail, setSavingMail] = useState(false);
+  const [mailMessage, setMailMessage] = useState("");
+  const updateMail = async (checked: boolean) => {
+    if (savingMail) return;
+    setSavingMail(true);
+    setMailMessage("");
+    try {
+      const { error } = await supabaseBrowser().auth.updateUser({
+        data: { marketing_opt_in: checked },
+      });
+      if (error) throw error;
+      setMailMessage(checked ? "이메일 수신에 동의했어요." : "이메일 수신을 해제했어요.");
+    } catch {
+      setMailMessage("저장하지 못했어요. 다시 시도해 주세요.");
+    } finally {
+      setSavingMail(false);
+    }
+  };
 
   const deleteAccount = async () => {
     if (delBusy) return;
@@ -89,6 +107,18 @@ export default function SettingsPage() {
             <div className="px-6 py-5 border-b border-surface-container-high flex flex-wrap items-center gap-x-6 gap-y-1">
               <span className="w-28 text-sm text-on-surface-variant shrink-0">e-mail 주소</span>
               <span className="text-sm text-on-surface font-medium">{user.email}</span>
+            </div>
+
+            <div className="px-6 py-5 border-b border-surface-container-high text-sm">
+              <label className="flex items-start gap-3">
+                <input type="checkbox" className="mt-1" disabled={savingMail}
+                       checked={user.user_metadata?.marketing_opt_in === true}
+                       onChange={e => updateMail(e.target.checked)} />
+                <span>관심종목 공시 뉴스 등 마케팅 정보 이메일 수신에 동의합니다 (선택)</span>
+              </label>
+              <p role="status" className="text-xs text-on-surface-variant mt-2">
+                {savingMail ? "저장 중…" : mailMessage || "체크를 해제하면 수신을 중단할 수 있어요."}
+              </p>
             </div>
 
             {/* 비밀번호 변경 */}
