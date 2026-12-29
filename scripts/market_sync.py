@@ -84,44 +84,85 @@ def cutoff(now, zone):
     return (local.date() - dt.timedelta(days=int(local.hour < 17))).isoformat()
 
 
-def indices(now):
-    result = {}
-    for code, symbol in SYMBOLS.items():
-        zone = KR if code in ("KS11", "KQ11") else NY
-        last = cutoff(now, zone)
+def yahoo_closes(code):
+    zone = KR if code in ("KS11", "KQ11") else NY
+    res = request("https://query1.finance.yahoo.com/v8/finance/chart/" + SYMBOLS[code],
+                  params={"range": "6mo", "interval": "1d"},
+                  headers={"User-Agent": "Mozilla/5.0"}).json()["chart"]["result"][0]
+    require(res["meta"]["symbol"] == SYMBOLS[code], f"{code}: wrong symbol")
+    return {dt.datetime.fromtimestamp(t, zone).date().isoformat(): round(float(v), 2)
+            for t, v in zip(res["timestamp"], res["indicators"]["quote"][0]["close"])
+            if v and math.isfinite(v) and v > 0}
+
+
+def fdr_closes(code, now):
+    import FinanceDataReader as fdr
+    df = fdr.DataReader(code, now.date() - dt.timedelta(days=175))
+    return {d.date().isoformat(): round(float(v), 2)
+            for d, v in df.Close.dropna().items() if math.isfinite(v) and v > 0}
+
+
+def naver_closes(code, last):
+    label = {"KS11": "KOSPI", "KQ11": "KOSDAQ"}[code]
+    data = request(f"https://m.stock.naver.com/api/index/{label}/price",
+                   params={"pageSize": 60, "page": 1},
+                   headers={"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"}).json()
+    return {x["localTradedAt"]: float(x["closePrice"].replace(",", ""))
+            for x in data if x["localTradedAt"] <= last}
+
+
+def index_closes(code, now):
+    korean = code in ("KS11", "KQ11")
+    last = cutoff(now, KR if korean else NY)
+    final = naver_closes(code, last) if korean else {}
+    if korean:
+        require(bool(final), f"{code}: no confirmation data")
+    for alternate in (False, True):
         try:
-            res = request("https://query1.finance.yahoo.com/v8/finance/chart/" + symbol,
-                          params={"range": "6mo", "interval": "1d"},
-                          headers={"User-Agent": "Mozilla/5.0"}).json()["chart"]["result"][0]
-            times = res["timestamp"]
-            closes = res["indicators"]["quote"][0]["close"]
-            values = {dt.datetime.fromtimestamp(t, zone).date().isoformat(): round(float(v), 2)
-                      for t, v in zip(times, closes) if v and math.isfinite(v) and v > 0}
-        except (RuntimeError, ValueError, TypeError, KeyError, IndexError):
-            import FinanceDataReader as fdr
-            df = fdr.DataReader(code, now.date() - dt.timedelta(days=175))
-            values = {d.date().isoformat(): round(float(v), 2)
-                      for d, v in df.Close.dropna().items() if v > 0}
-        if zone == KR:
-            # A cached listing can contain an intraday snapshot even after closing.
-            label = "KOSPI" if code == "KS11" else "KOSDAQ"
-            data = request(f"https://m.stock.naver.com/api/index/{label}/price",
-                           params={"pageSize": 60, "page": 1},
-                           headers={"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"}).json()
-            final = {x["localTradedAt"]: float(x["closePrice"].replace(",", ""))
-                     for x in data if x["localTradedAt"] <= last}
-            require(final and max(final) == max(d for d in values if d <= last),
-                    f"{code}: date not confirmed")
-            require(all(d in values and abs(values[d] - v) <= .011 for d, v in final.items()
-                        if d >= START), f"{code}: unconfirmed close")
-        result[code] = {d: v for d, v in values.items() if d <= last}
-        require(len(result[code]) >= 55 and (now.date() - dt.date.fromisoformat(max(result[code]))).days <= 8,
-                f"{code} upstream stale or short")
-    for a, b in (("KS11", "KQ11"), ("US500", "IXIC")):
-        since = (now.date() - dt.timedelta(days=100)).isoformat()
-        require({d for d in result[a] if d >= since} == {d for d in result[b] if d >= since},
-                f"{a}/{b} session mismatch")
-    return result
+            raw = fdr_closes(code, now) if alternate else yahoo_closes(code)
+            values = {d: v for d, v in raw.items() if d <= last}
+            require(len(values) >= 55 and
+                    (now.date() - dt.date.fromisoformat(max(values))).days <= 8,
+                    f"{code}: upstream stale or short")
+            if korean:
+                # A successful Yahoo response may still be a session behind.
+                # The KRX cache must pass the very same dated Naver check.
+                require(max(final) == max(values), f"{code}: date not confirmed")
+                require(all(d in values and abs(values[d] - v) <= .011
+                            for d, v in final.items() if d >= START),
+                        f"{code}: unconfirmed close")
+            return values
+        except Exception as exc:
+            if alternate:
+                raise
+            print(f"::warning::{code}: primary feed unavailable or unconfirmed "
+                  f"({type(exc).__name__}), checking alternate feed")
+
+
+def indices(now):
+    # Read-only legacy callers request a complete set.
+    return {c: index_closes(c, now) for c in SYMBOLS}
+
+
+def sync_index(code, now, apply, check):
+    values = index_closes(code, now)
+    saved = select("market_indices", "date", select="date,close", index_code="eq." + code,
+                   date="gte." + START)
+    have = {r["date"] for r in saved if r["close"] and r["close"] > 0}
+    require(have and max(have) >= min(values), f"{code}: need longer history")
+    rows = [dict(index_code=code, date=d, close=v) for d, v in values.items()
+            if d >= START and d not in have]
+    print(code, "stored", max(have), "due", max(values), "missing", len(rows))
+    if check:
+        require(not rows, f"{code}: missing closes")
+    if apply and rows:
+        insert("market_indices", rows)
+        got = select("market_indices", "date", select="date,close", index_code="eq." + code,
+                     date="gte." + min(r["date"] for r in rows))
+        actual = {r["date"]: r["close"] for r in got}
+        require(all(actual.get(r["date"]) == r["close"] for r in rows),
+                f"{code}: index verification failed")
+    return set(values)
 
 
 def history(code, size):
@@ -178,58 +219,54 @@ def collect(codes, days):
     return records, failures
 
 
-def run(apply=False, check=False):
-    now = dt.datetime.now(dt.timezone.utc)
-    idx = indices(now)
-    index_rows = []
-    for code, values in idx.items():
-        saved = select("market_indices", "date", select="date,close", index_code="eq." + code,
-                       date="gte." + START)
-        have = {r["date"] for r in saved if r["close"] and r["close"] > 0}
-        require(have and max(have) >= min(values), f"{code}: need longer history")
-        index_rows.extend(dict(index_code=code, date=d, close=v) for d, v in values.items()
-                          if d >= START and d not in have)
-        print(code, "stored", max(have), "due", max(values))
+def stock_sessions(now, checkpoint):
+    # Use a quorum of dated, actively traded stocks. No index feed is
+    # required to collect stocks, even if all four index feeds are offline.
+    last = cutoff(now, KR)
+    start = max(START, (dt.date.fromisoformat(checkpoint) - dt.timedelta(days=7)).isoformat())
+    size = max(12, (dt.date.fromisoformat(last) - dt.date.fromisoformat(start)).days + 5)
+    votes = Counter()
+    for code in ("005930", "000660", "035420"):
+        try:
+            sessions = {r["date"][:10] for r in history(code, size)
+                        if start <= r["date"][:10] <= last and bar(code, r)}
+            if checkpoint in sessions:
+                votes.update(sessions)
+        except Exception as exc:
+            print(f"::warning::Calendar reference {code} unavailable ({type(exc).__name__})")
+    days = {d for d, n in votes.items() if n >= 2}
+    require(checkpoint in days and max(days) == max(votes), "stock session not confirmed")
+    require((now.date() - dt.date.fromisoformat(max(days))).days <= 8, "stock calendar stale")
+    require(len(days) <= 90, "use a longer historical backfill")
+    return days
+
+
+def sync_prices(now, apply, check):
     codes = sorted(x["stock_code"] for x in select("companies", "stock_code", select="stock_code"))
     scr = select("screener", "stock_code", select="stock_code,price_date,price,market_cap")
     require(len(codes) > 1000 and len(scr) > 0.90 * len(codes), "unusual company count")
     dates = Counter(x["price_date"] for x in scr if x["price_date"] and x["price"] and x["market_cap"])
-    due = max(idx["KS11"])
     checkpoint = max(d for d, n in dates.items() if n >= len(codes) * .85)
-    print("screener", checkpoint, "due", due, dates[due], "missing index rows", len(index_rows))
-    require(checkpoint >= min(idx["KS11"]), "gap exceeds source window")
-    # A second price feed detects a frozen calendar.
-    reference = history("005930", 12)
-    latest = max(x["date"][:10] for x in reference if x["date"][:10] <= cutoff(now, KR))
-    require(latest == due, f"market calendar discrepancy {latest} vs {due}")
+    days = stock_sessions(now, checkpoint)
+    due = max(days)
+    print("screener", checkpoint, "due", due, "coverage", dates[due])
     if check:
-        require(not index_rows and dates[due] >= .90 * len(codes), "stale data")
-        return
-    if index_rows and apply:
-        insert("market_indices", index_rows)
-        for code in set(x["index_code"] for x in index_rows):
-            got = select("market_indices", "date", select="date,close", index_code="eq." + code,
-                         date="gte." + min(x["date"] for x in index_rows if x["index_code"] == code))
-            actual = {x["date"]: x["close"] for x in got}
-            require(all(actual.get(r["date"]) == r["close"] for r in index_rows
-                        if r["index_code"] == code), "index verification failed")
+        require(dates[due] >= .90 * len(codes), "stale prices")
+        return days
     if checkpoint == due and dates[due] >= .95 * len(codes) and os.getenv("AUDIT_RECENT") != "1":
-        return
-    # Include a trailing overlap for late reports. Never replace verified historical rows.
-    days = {d for d in idx["KS11"] if d >= max(START, (
-        dt.date.fromisoformat(checkpoint) - dt.timedelta(days=7)).isoformat())}
-    require(len(days) <= 90, "use a longer historical backfill")
+        return days
     old = load_prices(codes, min(days))
     records, failed = collect(codes, days)
     new = [r for key, r in sorted(records.items()) if key not in old]
     print("missing daily bars", len(new), "range", min(days), max(days))
     if not apply:
-        return
+        return days
     insert("prices", new)
     actual = load_prices(codes, min(days))
     for x in new:
         require(actual.get((x["stock_code"], x["date"])) == x, "price verification failed")
-    print("refreshed", db("rpc/refresh_screener", rows={}))
+    db("rpc/refresh_screener", rows={})
+    print("refreshed screener")
     after = select("screener", "stock_code", select="stock_code,price_date,price,market_cap")
     require(sum(row["price_date"] == due for row in after) >= .90 * len(codes),
             "screener delayed")
@@ -240,6 +277,54 @@ def run(apply=False, check=False):
                     and row["market_cap"] == actual[key]["market_cap"], "screener mismatch")
     require(not [c for c in failed if any((c, d) in old for d in days)],
             "missing recently active symbols. Retry with AUDIT_RECENT=1")
+    return days
+
+
+def run(apply=False, check=False):
+    now = dt.datetime.now(dt.timezone.utc)
+    errors = []
+    calendars = {}
+
+    def attempt(label, fn, *args):
+        try:
+            return fn(*args), None
+        except Exception as exc:
+            # Avoid URLs, request headers and raw payloads in CI logs.
+            reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+            return None, f"{label}: {reason}"
+
+    def record(label, outcome):
+        sessions, error = outcome
+        if error:
+            errors.append(error)
+            print("::warning::" + error)
+        else:
+            calendars[label] = sessions
+
+    # Complete price writes and the screener refresh before touching any index.
+    record("prices", attempt("prices", sync_prices, now, apply, check))
+    with futures.ThreadPoolExecutor(max_workers=len(SYMBOLS)) as pool:
+        jobs = {pool.submit(attempt, code, sync_index, code, now, apply, check): code
+                for code in SYMBOLS}
+        for job in futures.as_completed(jobs):
+            record(jobs[job], job.result())
+
+    # Report lag after successful writes. A late feed must not veto its peers.
+    if "prices" in calendars:
+        for code in ("KS11", "KQ11"):
+            if code in calendars:
+                missing = sorted(calendars["prices"] - calendars[code])
+                if missing:
+                    errors.append(f"{code}: missing Korean sessions {missing[:5]}")
+    since = max(START, (now.date() - dt.timedelta(days=100)).isoformat())
+    for a, b in (("KS11", "KQ11"), ("US500", "IXIC")):
+        if a in calendars and b in calendars:
+            for code, peer in ((a, b), (b, a)):
+                missing = sorted(d for d in calendars[peer] - calendars[code] if d >= since)
+                if missing:
+                    errors.append(f"{code}: session mismatch {missing[:5]}")
+    if errors:
+        raise RuntimeError("Incomplete market sync: " + "; ".join(errors))
 
 
 if __name__ == "__main__":
