@@ -180,6 +180,39 @@ class Markets(TestCase):
             with self.assertRaisesRegex(RuntimeError, "differs"):
                 m.sync_prices(None, False, True)
 
+    def test_repair_one_missing_bar_and_stale_screener_then_repeat(self):
+        day = "2026-12-28"
+        codes = ["005930", "000660"]
+        rows = [dict(stock_code=c, date=day, close=10, market_cap=200) for c in codes]
+        saved = rows[:1]
+        scr = [dict(stock_code=c, price_date=day, price=10, market_cap=200) for c in codes]
+        wrong = [scr[0], dict(scr[1], price=9)]
+        expected = {(r["stock_code"], day): r for r in rows}
+        with patch.object(m, "listing_prices", return_value=expected), \
+             patch.object(m, "select", side_effect=lambda t, *a, **kw: saved if t == "prices" else scr), \
+             patch.object(m, "insert", side_effect=lambda t, r: saved.extend(r)) as add, \
+             patch.object(m, "db") as refresh:
+            m.check_latest(codes, day, {}, wrong, repair=True)
+            m.check_latest(codes, day, {}, scr, repair=True)
+            add.assert_called_once_with("prices", [rows[1]])
+            refresh.assert_called_once_with("rpc/refresh_screener", rows={})
+            with self.assertRaisesRegex(RuntimeError, "stale screener"):
+                m.check_latest(codes, day, {}, wrong, repair=False)
+            saved[1] = dict(saved[1], close=99)
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                m.check_latest(codes, day, {}, scr, repair=True)
+            self.assertEqual(add.call_count, 1)
+            self.assertEqual(refresh.call_count, 1)
+
+    def test_index_conflict_is_reported_without_replacing_close(self):
+        day = "2026-12-28"
+        with patch.object(m, "index_closes", return_value={day: 101}), \
+             patch.object(m, "select", return_value=[dict(date=day, close=100)]), \
+             patch.object(m, "insert") as insert:
+            with self.assertRaisesRegex(RuntimeError, "index close mismatch"):
+                m.sync_index("KS11", None, False, True)
+            insert.assert_not_called()
+
 
 if __name__ == "__main__":
     main()

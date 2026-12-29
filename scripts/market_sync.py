@@ -157,6 +157,9 @@ def sync_index(code, now, apply, check):
     print(code, "stored", max(have), "due", max(values), "missing", len(rows))
     if check:
         require(not rows, f"{code}: missing closes")
+        latest = max(values)
+        require(any(r["date"] == latest and r["close"] == values[latest] for r in saved),
+                f"{code}: latest index close mismatch")
     if apply and rows:
         insert("market_indices", rows)
         got = select("market_indices", "date", select="date,close", index_code="eq." + code,
@@ -314,6 +317,38 @@ def stock_sessions(now, checkpoint):
     return days
 
 
+def check_latest(codes, due, volumes, scr, repair):
+    """Verify the entire latest listing, even if the coverage threshold was met."""
+    expected = listing_prices(codes, due, volumes)
+
+    def snapshot():
+        actual = select("prices", "stock_code", select="stock_code,date,close,market_cap",
+                        date="eq." + due)
+        return {(r["stock_code"], r["date"]): r for r in actual}
+
+    saved = snapshot()
+    missing = [v for k, v in expected.items() if k not in saved]
+    if repair and missing:
+        insert("prices", missing)
+        saved = snapshot()
+    conflicts = sum(saved.get(k) != v for k, v in expected.items())
+
+    def stale_count(rows):
+        return sum(1 for r in rows if (v := expected.get((r["stock_code"], due))) and
+                   (r["price_date"] != due or r["price"] != v["close"]
+                    or r["market_cap"] != v["market_cap"]))
+
+    stale = stale_count(scr)
+    if repair and not conflicts and (stale or missing):
+        db("rpc/refresh_screener", rows={})
+        scr = select("screener", "stock_code", select="stock_code,price_date,price,market_cap")
+        require(len(scr) > .90 * len(codes), "incomplete screener readback")
+    require(not conflicts, f"{due}: KRX listing differs from saved prices ({conflicts})")
+    require(not stale_count(scr), f"{due}: stale screener values")
+    if repair and (missing or stale):
+        print("MARKET_REPAIRED", due, "prices", len(missing), "screener", stale)
+
+
 def sync_prices(now, apply, check):
     codes = sorted(x["stock_code"] for x in select("companies", "stock_code", select="stock_code"))
     scr = select("screener", "stock_code", select="stock_code,price_date,price,market_cap")
@@ -330,14 +365,11 @@ def sync_prices(now, apply, check):
     if check:
         require(dates[due] >= .90 * len(codes), "stale prices")
         if hosted:
-            expected = listing_prices(codes, due, volumes)
-            actual = select("prices", "stock_code", select="stock_code,date,close,market_cap",
-                            date="eq." + due)
-            saved = {(r["stock_code"], r["date"]): r for r in actual}
-            require(all(saved.get(k) == v for k, v in expected.items()),
-                    f"{due}: KRX listing differs from saved prices")
+            check_latest(codes, due, volumes, scr, repair=False)
         return days
     if checkpoint == due and dates[due] >= .95 * len(codes) and os.getenv("AUDIT_RECENT") != "1":
+        if hosted and apply:
+            check_latest(codes, due, volumes, scr, repair=True)
         return days
     if hosted:
         # An unavailable past file must never hold up a newer session.

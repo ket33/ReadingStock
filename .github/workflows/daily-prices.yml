@@ -2,8 +2,11 @@ name: daily-prices
 
 on:
   schedule:
-    # KST 08:37 Tue-Sat after the US close, 18:17 & 21:37 Mon-Fri after Seoul closes.
+    # KST 08:37 Tue-Sat after the US close. Load at 17:17 on weekdays,
+    # check and repair at 18:00 every day, retry at 18:17 and 21:37 on weekdays.
     - cron: "37 23 * * 1-5"
+    - cron: "17 8 * * 1-5"
+    - cron: "0 9 * * *"
     - cron: "17 9 * * 1-5"
     - cron: "37 12 * * 1-5"
   workflow_dispatch:
