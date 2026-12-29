@@ -1,10 +1,16 @@
 from datetime import date, datetime, timedelta, timezone
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import market_sync as m
 
 
 class Markets(TestCase):
+    def setUp(self):
+        # Don't emit GitHub warning annotations for simulated provider failures.
+        output = patch("builtins.print")
+        output.start()
+        self.addCleanup(output.stop)
+
     def test_exchange_dates(self):
         now = datetime(2026, 12, 24, 8, 30, tzinfo=timezone.utc)
         self.assertEqual(m.cutoff(now, m.KR), "2026-12-24")
@@ -58,6 +64,7 @@ class Markets(TestCase):
             with self.assertRaisesRegex(RuntimeError, "unconfirmed close"):
                 m.index_closes("KS11", now)
 
+    @patch.dict(m.os.environ, {"GITHUB_ACTIONS": "false"})
     def test_one_bad_index_cannot_block_prices_refresh_or_other_indices(self):
         day, prev = "2026-12-28", "2026-12-24"
         codes = [str(i).zfill(6) for i in range(1001)]
@@ -107,6 +114,71 @@ class Markets(TestCase):
             with self.assertRaisesRegex(RuntimeError, "US500: write failed"):
                 m.run(apply=True)
             self.assertEqual({call.args[0] for call in worker.call_args_list}, set(m.SYMBOLS))
+
+    def test_listing_validates_cap_volume_and_rejects_partial_snapshot(self):
+        day = "2026-12-28"
+        csv = ("Code,Low,High,Close,Stocks,Marcap,Volume\n"
+               "005930,100,150,120,10,1200,303\n"
+               "000660,80,100,95,100,9500,202\n"
+               "035420,81,101,88,200,17600,101\n")
+        refs = {"005930": {day: 303}, "000660": {day: 202}}
+        with patch.object(m, "request", return_value=Mock(content=csv.encode())) as req:
+            got = m.listing_prices(m.REFERENCES, day, refs)
+            self.assertEqual(got["005930", day]["market_cap"], 1200)
+            self.assertIn(day + ".csv", req.call_args.args[0])
+            for bad in (csv.replace("303", "150"), csv.replace("1200", "120"),
+                        csv.replace("035420", "005930"), csv.replace("101\n", "0\n")):
+                req.return_value.content = bad.encode()
+                with self.assertRaises(RuntimeError):
+                    m.listing_prices(m.REFERENCES, day, refs)
+
+    def test_hosted_calendar_two_references_needed(self):
+        now = datetime(2026, 12, 29, 1, tzinfo=timezone.utc)
+        prev, due = "2026-12-24", "2026-12-28"
+        with patch.object(m, "reference_volumes", side_effect=[
+            {prev: 1, due: 2}, {prev: 5, due: 3}, RuntimeError("offline")
+        ]):
+            self.assertEqual(m.listing_calendar(now, prev)[0], {prev, due})
+        with patch.object(m, "reference_volumes", side_effect=[
+            {prev: 1, due: 2}, {prev: 5}, RuntimeError("offline")
+        ]):
+            with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                m.listing_calendar(now, prev)
+
+    @patch.dict(m.os.environ, {"GITHUB_ACTIONS": "true"})
+    def test_hosted_write_refresh_and_check_without_daum(self):
+        prev, due = "2026-12-24", "2026-12-28"
+        codes = [str(i).zfill(6) for i in range(1001)]
+        def sample(day):
+            return {(c, day): dict(stock_code=c, date=day, close=120, market_cap=1200)
+                    for c in codes}
+        saved = sample(prev)
+        refresh = []
+        def select(table, order, **kw):
+            if table == "companies":
+                return [{"stock_code": c} for c in codes]
+            if table == "prices":
+                return [r for r in saved.values() if r["date"] == due]
+            return [dict(stock_code=c, price_date=due if refresh else prev,
+                         price=120, market_cap=1200) for c in codes]
+        def insert(table, rows):
+            self.assertEqual(table, "prices")
+            self.assertEqual(rows, list(sample(due).values()))
+            saved.update({(r["stock_code"], due): r for r in rows})
+        with patch.object(m, "history", side_effect=AssertionError("Unexpected Daum request")), \
+             patch.object(m, "select", side_effect=select), \
+             patch.object(m, "listing_calendar", return_value=({prev, due}, {})), \
+             patch.object(m, "listing_prices", side_effect=lambda cs, d, v: sample(d)), \
+             patch.object(m, "load_prices", side_effect=lambda *args: saved.copy()), \
+             patch.object(m, "insert", side_effect=insert) as write, \
+             patch.object(m, "db", side_effect=lambda path, **kw: refresh.append(path)):
+            m.sync_prices(None, True, False)
+            m.sync_prices(None, False, True)
+            self.assertEqual(refresh, ["rpc/refresh_screener"])
+            write.assert_called_once()
+            saved.pop((codes[0], due))
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                m.sync_prices(None, False, True)
 
 
 if __name__ == "__main__":

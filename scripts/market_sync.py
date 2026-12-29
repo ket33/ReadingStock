@@ -5,7 +5,9 @@ dated, per-symbol daily bars, and insert absent keys only. Reruns are safe.
 """
 import argparse
 import concurrent.futures as futures
+import csv
 import datetime as dt
+import io
 import math
 import os
 import threading
@@ -33,18 +35,18 @@ def session():
     return LOCAL.s
 
 
-def request(url, **kw):
-    for attempt in range(4):
+def request(url, *, timeout=45, attempts=4, **kw):
+    for attempt in range(attempts):
         try:
             r = session().request("POST" if "json" in kw else "GET", url,
-                                  timeout=45, allow_redirects=False, **kw)
+                                  timeout=timeout, allow_redirects=False, **kw)
             if 200 <= r.status_code < 300:
                 return r
             if r.status_code not in (429, 500, 502, 503, 504, 520, 522, 524):
                 break
             time.sleep(10 if r.status_code == 429 else 2 ** attempt)
         except requests.RequestException:
-            if attempt == 3:
+            if attempt == attempts - 1:
                 raise RuntimeError("network unavailable") from None
             time.sleep(2 ** attempt)
     raise RuntimeError(f"HTTP {r.status_code}")
@@ -219,6 +221,77 @@ def collect(codes, days):
     return records, failures
 
 
+REFERENCES = ("005930", "000660", "035420")
+
+
+def reference_volumes(code, start, last):
+    # Naver's displayed price may include another venue. Only use the dated
+    # volume to establish the session and reject an intraday listing.
+    rows = request(f"https://m.stock.naver.com/api/stock/{code}/price",
+                   params={"pageSize": 60, "page": 1},
+                   headers={"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"},
+                   timeout=12, attempts=2).json()
+    return {r["localTradedAt"]: int(r["accumulatedTradingVolume"])
+            for r in rows if start <= r["localTradedAt"] <= last
+            and int(r["accumulatedTradingVolume"]) > 0}
+
+
+def listing_calendar(now, checkpoint):
+    last = cutoff(now, KR)
+    start = max(START, (dt.date.fromisoformat(checkpoint) - dt.timedelta(days=7)).isoformat())
+    volumes = {}
+    with futures.ThreadPoolExecutor(3) as pool:
+        jobs = {pool.submit(reference_volumes, c, start, last): c for c in REFERENCES}
+        for job in futures.as_completed(jobs):
+            try:
+                data = job.result()
+                if checkpoint in data:
+                    volumes[jobs[job]] = data
+            except Exception as exc:
+                print(f"::warning::Volume reference unavailable ({type(exc).__name__})")
+    votes = Counter(day for data in volumes.values() for day in data)
+    days = {day for day, count in votes.items() if count >= 2}
+    require(checkpoint in days and max(days) == max(votes), "stock session not confirmed")
+    require((now.date() - dt.date.fromisoformat(max(days))).days <= 8, "stock calendar stale")
+    return days, volumes
+
+
+def listing_prices(codes, day, volumes):
+    # One date-specific file replaces thousands of individual requests from
+    # the hosted runner. It may exist before market close, so verify identity,
+    # market coverage, final trading volumes and monetary units before writes.
+    require(dt.date.fromisoformat(day).isoformat() == day, "invalid listing date")
+    url = ("https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/"
+           f"refs/heads/master/data/listing/krx/{day}.csv")
+    data = request(url, timeout=20, attempts=2).content.decode("utf-8-sig")
+    wanted = set(codes)
+    matched = set()
+    records = {}
+    seen = set()
+    for r in csv.DictReader(io.StringIO(data)):
+        code = r["Code"]
+        require(code and code not in seen, f"{day}: duplicate or empty listing code")
+        seen.add(code)
+        if code not in wanted and code not in REFERENCES:
+            continue
+        volume = int(r["Volume"])
+        require(volume >= 0, f"{day}: invalid volume")
+        if volume == 0:
+            continue
+        if code in REFERENCES and volume == volumes.get(code, {}).get(day):
+            matched.add(code)
+        price, shares, cap = int(r["Close"]), int(r["Stocks"]), int(r["Marcap"])
+        require(0 < int(r["Low"]) <= price <= int(r["High"]) < 10**8
+                and 0 < shares < 10**12 and cap == price * shares,
+                f"{day}: invalid price or market cap {code}")
+        if code in wanted:
+            records[code, day] = dict(stock_code=code, date=day, close=price, market_cap=cap)
+    require(len(matched) >= 2, f"{day}: unconfirmed or intraday KRX snapshot")
+    require(len(records) >= .90 * len(wanted), f"{day}: insufficient KRX coverage")
+    print("Validated KRX listing", day, "reference matches", len(matched), "eligible", len(records))
+    return records
+
+
 def stock_sessions(now, checkpoint):
     # Use a quorum of dated, actively traded stocks. No index feed is
     # required to collect stocks, even if all four index feeds are offline.
@@ -226,7 +299,7 @@ def stock_sessions(now, checkpoint):
     start = max(START, (dt.date.fromisoformat(checkpoint) - dt.timedelta(days=7)).isoformat())
     size = max(12, (dt.date.fromisoformat(last) - dt.date.fromisoformat(start)).days + 5)
     votes = Counter()
-    for code in ("005930", "000660", "035420"):
+    for code in REFERENCES:
         try:
             sessions = {r["date"][:10] for r in history(code, size)
                         if start <= r["date"][:10] <= last and bar(code, r)}
@@ -247,16 +320,38 @@ def sync_prices(now, apply, check):
     require(len(codes) > 1000 and len(scr) > 0.90 * len(codes), "unusual company count")
     dates = Counter(x["price_date"] for x in scr if x["price_date"] and x["price"] and x["market_cap"])
     checkpoint = max(d for d, n in dates.items() if n >= len(codes) * .85)
-    days = stock_sessions(now, checkpoint)
+    hosted = os.getenv("GITHUB_ACTIONS") == "true"
+    if hosted:
+        days, volumes = listing_calendar(now, checkpoint)
+    else:
+        days = stock_sessions(now, checkpoint)
     due = max(days)
     print("screener", checkpoint, "due", due, "coverage", dates[due])
     if check:
         require(dates[due] >= .90 * len(codes), "stale prices")
+        if hosted:
+            expected = listing_prices(codes, due, volumes)
+            actual = select("prices", "stock_code", select="stock_code,date,close,market_cap",
+                            date="eq." + due)
+            saved = {(r["stock_code"], r["date"]): r for r in actual}
+            require(all(saved.get(k) == v for k, v in expected.items()),
+                    f"{due}: KRX listing differs from saved prices")
         return days
     if checkpoint == due and dates[due] >= .95 * len(codes) and os.getenv("AUDIT_RECENT") != "1":
         return days
+    if hosted:
+        # An unavailable past file must never hold up a newer session.
+        records, failed = {}, []
+        for day in sorted(days, reverse=True):
+            try:
+                records.update(listing_prices(codes, day, volumes))
+            except Exception as exc:
+                failed.append(day)
+                print(f"::warning::{day}: KRX snapshot rejected ({type(exc).__name__})")
+        require(records, "no validated KRX snapshots")
+    else:
+        records, failed = collect(codes, days)
     old = load_prices(codes, min(days))
-    records, failed = collect(codes, days)
     new = [r for key, r in sorted(records.items()) if key not in old]
     print("missing daily bars", len(new), "range", min(days), max(days))
     if not apply:
@@ -275,8 +370,11 @@ def sync_prices(now, apply, check):
         if key in actual:
             require(row["price_date"] == due and row["price"] == actual[key]["close"]
                     and row["market_cap"] == actual[key]["market_cap"], "screener mismatch")
-    require(not [c for c in failed if any((c, d) in old for d in days)],
-            "missing recently active symbols. Retry with AUDIT_RECENT=1")
+    if hosted:
+        require(not failed, f"missing KRX snapshots {failed}")
+    else:
+        require(not [c for c in failed if any((c, d) in old for d in days)],
+                "missing recently active symbols. Retry with AUDIT_RECENT=1")
     return days
 
 
@@ -316,6 +414,10 @@ def run(apply=False, check=False):
                 missing = sorted(calendars["prices"] - calendars[code])
                 if missing:
                     errors.append(f"{code}: missing Korean sessions {missing[:5]}")
+        if all(code in calendars for code in ("KS11", "KQ11")):
+            shared = calendars["KS11"] & calendars["KQ11"]
+            if shared and max(shared) > max(calendars["prices"]):
+                errors.append(f"prices: calendar behind confirmed session {max(shared)}")
     since = max(START, (now.date() - dt.timedelta(days=100)).isoformat())
     for a, b in (("KS11", "KQ11"), ("US500", "IXIC")):
         if a in calendars and b in calendars:
