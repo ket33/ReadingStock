@@ -115,7 +115,8 @@ class Markets(TestCase):
                 m.run(apply=True)
             self.assertEqual({call.args[0] for call in worker.call_args_list}, set(m.SYMBOLS))
 
-    def test_listing_validates_cap_volume_and_rejects_partial_snapshot(self):
+    @patch.object(m, "matches_krx_bar", return_value=False)
+    def test_listing_validates_cap_volume_and_rejects_partial_snapshot(self, fallback):
         day = "2026-12-28"
         csv = ("Code,Low,High,Close,Stocks,Marcap,Volume\n"
                "005930,100,150,120,10,1200,303\n"
@@ -124,6 +125,7 @@ class Markets(TestCase):
         refs = {"005930": {day: 303}, "000660": {day: 202}}
         with patch.object(m, "request", return_value=Mock(content=csv.encode())) as req:
             got = m.listing_prices(m.REFERENCES, day, refs)
+            fallback.assert_not_called()
             self.assertEqual(got["005930", day]["market_cap"], 1200)
             self.assertIn(day + ".csv", req.call_args.args[0])
             for bad in (csv.replace("303", "150"), csv.replace("1200", "120"),
@@ -131,6 +133,34 @@ class Markets(TestCase):
                 req.return_value.content = bad.encode()
                 with self.assertRaises(RuntimeError):
                     m.listing_prices(m.REFERENCES, day, refs)
+
+    def test_latest_volume_mismatch_needs_two_matching_krx_bars(self):
+        day = "2026-12-30"
+        refs = {"005930": (120, 300), "000660": (95, 200), "035420": (88, 100)}
+        volumes = {"005930": {day: 300}, "000660": {day: 250}, "035420": {day: 150}}
+        with patch.object(m, "matches_krx_bar", side_effect=[RuntimeError(), True, True]) as alt:
+            self.assertEqual(m.confirm_listing(day, refs, volumes)[1], 2)
+            alt.assert_called_with("035420", day, 88, 100)
+        with patch.object(m, "matches_krx_bar", side_effect=[False, True, False]):
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                m.confirm_listing(day, refs, volumes)
+
+    def test_krx_reference_requires_final_same_day_price_and_volume(self):
+        day = "2026-12-30"
+        close = datetime(2026, 12, 30, 15, 30, tzinfo=m.KR).timestamp()
+        meta = dict(symbol="005930.KS", currency="KRW", exchangeName="KSC", regularMarketTime=close)
+        chart = dict(meta=meta, timestamp=[close - 6 * 3600],
+                     indicators=dict(quote=[dict(close=[120], volume=[300])]))
+        with patch.object(m, "request") as req:
+            req.return_value.json.return_value = {"chart": {"result": [chart]}}
+            self.assertTrue(m.matches_krx_bar("005930", day, 120, 300))
+            self.assertFalse(m.matches_krx_bar("005930", day, 119, 300))
+            self.assertFalse(m.matches_krx_bar("005930", day, 120, 299))
+            self.assertFalse(m.matches_krx_bar("005930", "2026-12-29", 120, 300))
+            meta["regularMarketTime"] = close - 60
+            self.assertFalse(m.matches_krx_bar("005930", day, 120, 300))
+            with self.assertRaisesRegex(RuntimeError, "wrong symbol"):
+                m.matches_krx_bar("000660", day, 120, 300)
 
     def test_hosted_calendar_two_references_needed(self):
         now = datetime(2026, 12, 29, 1, tzinfo=timezone.utc)

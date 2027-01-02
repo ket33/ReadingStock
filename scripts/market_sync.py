@@ -86,12 +86,17 @@ def cutoff(now, zone):
     return (local.date() - dt.timedelta(days=int(local.hour < 17))).isoformat()
 
 
+def yahoo_chart(symbol, period="6mo"):
+    res = request("https://query1.finance.yahoo.com/v8/finance/chart/" + symbol,
+                  params={"range": period, "interval": "1d"},
+                  headers={"User-Agent": "Mozilla/5.0"}).json()["chart"]["result"][0]
+    require(res["meta"]["symbol"] == symbol, f"{symbol}: wrong symbol")
+    return res
+
+
 def yahoo_closes(code):
     zone = KR if code in ("KS11", "KQ11") else NY
-    res = request("https://query1.finance.yahoo.com/v8/finance/chart/" + SYMBOLS[code],
-                  params={"range": "6mo", "interval": "1d"},
-                  headers={"User-Agent": "Mozilla/5.0"}).json()["chart"]["result"][0]
-    require(res["meta"]["symbol"] == SYMBOLS[code], f"{code}: wrong symbol")
+    res = yahoo_chart(SYMBOLS[code])
     return {dt.datetime.fromtimestamp(t, zone).date().isoformat(): round(float(v), 2)
             for t, v in zip(res["timestamp"], res["indicators"]["quote"][0]["close"])
             if v and math.isfinite(v) and v > 0}
@@ -259,6 +264,42 @@ def listing_calendar(now, checkpoint):
     return days, volumes
 
 
+def matches_krx_bar(code, day, price, volume):
+    chart = yahoo_chart(code + ".KS", "3mo")
+    meta = chart["meta"]
+    require(meta["currency"] == "KRW" and meta["exchangeName"] == "KSC",
+            "unexpected reference market")
+    last = dt.datetime.fromtimestamp(meta["regularMarketTime"], KR)
+    target = dt.date.fromisoformat(day)
+    if last.date() < target or (last.date() == target and last.time() < dt.time(15, 30)):
+        return False
+    quote = chart["indicators"]["quote"][0]
+    for stamp, close, qty in zip(chart["timestamp"], quote["close"], quote["volume"]):
+        if dt.datetime.fromtimestamp(stamp, KR).date() == target:
+            return (close, qty) == (price, volume)
+    return False
+
+
+def confirm_listing(day, references, volumes):
+    # The latest Naver bar can aggregate multiple venues until the next session.
+    # Require a quorum from one feed, never combine two single-source votes.
+    matches = sum(volumes.get(code, {}).get(day) == volume
+                  for code, (_, volume) in references.items())
+    if matches >= 2:
+        return "Naver volume", matches
+    confirmed = 0
+    for code, (price, volume) in references.items():
+        try:
+            if matches_krx_bar(code, day, price, volume):
+                confirmed += 1
+        except (RuntimeError, KeyError, TypeError, IndexError, ValueError) as exc:
+            print(f"::warning::{day}: {code} reference unavailable ({type(exc).__name__})")
+        if confirmed >= 2:
+            return "Yahoo KRX close and volume", confirmed
+    raise RuntimeError(f"{day}: unconfirmed or intraday KRX snapshot "
+                       f"(Naver {matches}, Yahoo {confirmed})")
+
+
 def listing_prices(codes, day, volumes):
     # One date-specific file replaces thousands of individual requests from
     # the hosted runner. It may exist before market close, so verify identity,
@@ -268,7 +309,7 @@ def listing_prices(codes, day, volumes):
            f"refs/heads/master/data/listing/krx/{day}.csv")
     data = request(url, timeout=20, attempts=2).content.decode("utf-8-sig")
     wanted = set(codes)
-    matched = set()
+    references = {}
     records = {}
     seen = set()
     for r in csv.DictReader(io.StringIO(data)):
@@ -281,17 +322,17 @@ def listing_prices(codes, day, volumes):
         require(volume >= 0, f"{day}: invalid volume")
         if volume == 0:
             continue
-        if code in REFERENCES and volume == volumes.get(code, {}).get(day):
-            matched.add(code)
         price, shares, cap = int(r["Close"]), int(r["Stocks"]), int(r["Marcap"])
         require(0 < int(r["Low"]) <= price <= int(r["High"]) < 10**8
                 and 0 < shares < 10**12 and cap == price * shares,
                 f"{day}: invalid price or market cap {code}")
+        if code in REFERENCES:
+            references[code] = (price, volume)
         if code in wanted:
             records[code, day] = dict(stock_code=code, date=day, close=price, market_cap=cap)
-    require(len(matched) >= 2, f"{day}: unconfirmed or intraday KRX snapshot")
     require(len(records) >= .90 * len(wanted), f"{day}: insufficient KRX coverage")
-    print("Validated KRX listing", day, "reference matches", len(matched), "eligible", len(records))
+    source, matches = confirm_listing(day, references, volumes)
+    print("Validated KRX listing", day, source, "matches", matches, "eligible", len(records))
     return records
 
 
